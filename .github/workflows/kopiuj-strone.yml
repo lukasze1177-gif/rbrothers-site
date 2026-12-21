@@ -1,0 +1,200 @@
+name: Kopiuj aktualna strone rbrothers.pl
+on:
+  push:
+    paths:
+      - ".github/workflows/kopiuj-strone.yml"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  kopiuj:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pobierz strone i zasoby z rbrothers.pl
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import collections, pathlib, posixpath, re, urllib.error, urllib.parse, urllib.request
+          BASE = "https://rbrothers.pl"
+          HOSTS = {"rbrothers.pl", "www.rbrothers.pl"}
+          ASSETS = {".js", ".css", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".svg", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".otf", ".mp4", ".webm", ".json", ".txt", ".xml", ".webmanifest", ".pdf"}
+          def fetch(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; kopiowanie strony wlasciciela do GitHub Pages)", "Accept": "*/*"})
+              try:
+                  with urllib.request.urlopen(req, timeout=40) as resp:
+                      return resp.status, resp.headers.get_content_type(), resp.read()
+              except urllib.error.HTTPError as err:
+                  return err.code, "", b""
+              except Exception as err:
+                  print("BLAD POBIERANIA", url, err)
+                  return 0, "", b""
+          queue = collections.deque()
+          queued = set()
+          downloaded = {}
+          def enqueue(url):
+              parsed = urllib.parse.urlparse(urllib.parse.urljoin(BASE + "/", url))
+              if parsed.netloc not in HOSTS:
+                  return
+              clean = urllib.parse.urlunparse(parsed._replace(query="", fragment=""))
+              if clean not in queued:
+                  queued.add(clean)
+                  queue.append(clean)
+          def consider(ref, base_url):
+              if not ref or ref.startswith(("data:", "mailto:", "tel:", "javascript:", "#")) or "${" in ref or "{" in ref:
+                  return
+              url = urllib.parse.urljoin(base_url, ref.strip())
+              parsed = urllib.parse.urlparse(url)
+              if parsed.netloc not in HOSTS:
+                  return
+              ext = pathlib.PurePosixPath(parsed.path).suffix.lower()
+              if ext in ASSETS or "/assets/" in parsed.path:
+                  enqueue(url)
+          def parse_html_refs(html, base_url):
+              for ref in re.findall(r'(?:src|href|poster|content|data-src)\s*=\s*["\']([^"\']+)["\']', html, re.I):
+                  consider(ref, base_url)
+              for srcset in re.findall(r'srcset\s*=\s*["\']([^"\']+)["\']', html, re.I):
+                  for part in srcset.split(","):
+                      bits = part.strip().split()
+                      if bits:
+                          consider(bits[0], base_url)
+              for style_url in re.findall(r'url\(\s*["\']?([^)"\']+)', html, re.I):
+                  consider(style_url, base_url)
+          def parse_text_refs(text, base_url):
+              for ref in re.findall(r'url\(\s*["\']?([^)"\']+)', text, re.I):
+                  consider(ref, base_url)
+              pattern = r'["\'`]([^"\'`\s]{1,300}\.(?:js|css|png|jpe?g|webp|avif|svg|gif|ico|woff2?|ttf|otf|mp4|webm|json|webmanifest)(?:\?[^"\'`]*)?)["\'`]'
+              for ref in re.findall(pattern, text):
+                  if ref.startswith(("/", "http://", "https://", "./", "../")):
+                      consider(ref, base_url)
+                  elif "/" in ref:
+                      consider("/" + ref, base_url)
+                      consider(ref, base_url)
+                  else:
+                      consider(ref, base_url)
+                      consider("/" + ref, base_url)
+          routes = collections.deque(["/"])
+          seen_routes = {"/"}
+          raw_routes = {}
+          status, ctype, data = fetch(BASE + "/sitemap.xml")
+          if status == 200:
+              for loc in re.findall(r"<loc>([^<]+)</loc>", data.decode("utf-8", "ignore")):
+                  path = urllib.parse.urlparse(loc.strip()).path or "/"
+                  if path not in seen_routes:
+                      seen_routes.add(path)
+                      routes.append(path)
+          print("Podstrony z mapy witryny:", len(seen_routes))
+          while routes and len(raw_routes) < 300:
+              path = routes.popleft()
+              url = BASE + path
+              status, ctype, data = fetch(url)
+              print("STRONA", status, path, len(data))
+              if status != 200 or not data:
+                  continue
+              html = data.decode("utf-8", "ignore")
+              if "<html" not in html.lower() and "<!doctype" not in html.lower():
+                  continue
+              raw_routes[path] = html
+              parse_html_refs(html, url)
+              for href in re.findall(r'href\s*=\s*["\']([^"\']+)["\']', html, re.I):
+                  parsed = urllib.parse.urlparse(urllib.parse.urljoin(url, href))
+                  if parsed.netloc in HOSTS and not pathlib.PurePosixPath(parsed.path).suffix:
+                      route = parsed.path or "/"
+                      if route not in seen_routes:
+                          seen_routes.add(route)
+                          routes.append(route)
+          if "/" not in raw_routes:
+              raise SystemExit("Nie udalo sie pobrac strony glownej rbrothers.pl")
+          for common in ["/favicon.ico", "/favicon.svg", "/apple-touch-icon.png", "/robots.txt", "/sitemap.xml", "/manifest.json", "/site.webmanifest", "/llms.txt", "/og-image.jpg", "/og-image.png"]:
+              enqueue(BASE + common)
+          while queue:
+              url = queue.popleft()
+              parsed = urllib.parse.urlparse(url)
+              rel = urllib.parse.unquote(parsed.path).lstrip("/")
+              if not rel or ".." in pathlib.Path(rel).parts:
+                  continue
+              status, ctype, data = fetch(url)
+              ext = pathlib.PurePosixPath(parsed.path).suffix.lower()
+              if status != 200 or not data or ctype == "text/html":
+                  print("POMINIETO ZASOB", status, ctype, url)
+                  continue
+              target = pathlib.Path(rel)
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_bytes(data)
+              downloaded[rel] = data
+              print("ZASOB", rel, len(data))
+              if ext in {".css", ".js", ".json", ".webmanifest"}:
+                  parse_text_refs(data.decode("utf-8", "ignore"), url)
+          def process_html(html, depth, always_base=False):
+              prefix = "../" * depth
+              def repl(match):
+                  attr, quote, url = match.group(1), match.group(2), match.group(3)
+                  if url.startswith("/") and not url.startswith("//"):
+                      target = url[1:]
+                      new = prefix + target if target else (prefix or "./")
+                      return attr + "=" + quote + new + quote
+                  if attr.lower() in {"src", "poster"} and url.startswith(BASE + "/"):
+                      return attr + "=" + quote + prefix + url[len(BASE) + 1:] + quote
+                  return match.group(0)
+              html = re.sub(r'(src|href|poster)\s*=\s*(["\'])([^"\']*)\2', repl, html, flags=re.I)
+              def srcset_repl(match):
+                  value = re.sub(r'(?<=[\s,])/(?=[A-Za-z0-9])', prefix, match.group(2))
+                  value = re.sub(r'^/(?=[A-Za-z0-9])', prefix, value)
+                  return "srcset=" + match.group(1) + value + match.group(1)
+              html = re.sub(r'srcset\s*=\s*(["\'])([^"\']*)\1', srcset_repl, html, flags=re.I)
+              html = re.sub(r'url\(\s*(["\']?)/', r'url(\1' + prefix, html, flags=re.I)
+              if always_base:
+                  script = '<script>window.__RB_BASE__=location.hostname.endsWith(".github.io")?"/rbrothers-site/":"/";document.write(\'<base href="\'+window.__RB_BASE__+\'">\');if(location.hostname.endsWith(".github.io")&&location.pathname.indexOf("/rbrothers-site")===0){history.replaceState(null,"",(location.pathname.slice(15)||"/")+location.search+location.hash);}</script>'
+              else:
+                  script = '<script>window.__RB_BASE__="/";if(location.hostname.endsWith(".github.io")&&location.pathname.indexOf("/rbrothers-site")===0){window.__RB_BASE__="/rbrothers-site/";var r=location.pathname.slice(15)||"/";document.write(\'<base href="/rbrothers-site\'+(r.endsWith("/")?r:r+"/")+\'">\');history.replaceState(null,"",r+location.search+location.hash);}</script>'
+              if re.search(r"<head[^>]*>", html, re.I):
+                  html = re.sub(r"(<head[^>]*>)", r"\1" + script, html, count=1, flags=re.I)
+              else:
+                  html = script + html
+              return html
+          for path, html in raw_routes.items():
+              clean = path.strip("/")
+              if not clean:
+                  target = pathlib.Path("index.html")
+                  depth = 0
+              elif clean.endswith(".html"):
+                  target = pathlib.Path(clean)
+                  depth = len(target.parts) - 1
+              else:
+                  target = pathlib.Path(clean) / "index.html"
+                  depth = len(pathlib.Path(clean).parts)
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_text(process_html(html, depth), encoding="utf-8")
+              print("ZAPISANO STRONE", target)
+          pathlib.Path("404.html").write_text(process_html(raw_routes["/"], 0, True), encoding="utf-8")
+          for rel, data in list(downloaded.items()):
+              ext = pathlib.PurePosixPath(rel).suffix.lower()
+              if ext == ".css":
+                  text = data.decode("utf-8", "ignore")
+                  css_dir = posixpath.dirname(rel) or "."
+                  def css_repl(match):
+                      target = match.group(2).lstrip("/")
+                      return "url(" + match.group(1) + posixpath.relpath(target, css_dir) + match.group(1) + ")"
+                  text = re.sub(r'url\(\s*(["\']?)(/[^)"\']+)\1\s*\)', css_repl, text, flags=re.I)
+                  pathlib.Path(rel).write_text(text, encoding="utf-8")
+              elif ext == ".js":
+                  text = data.decode("utf-8", "ignore")
+                  def js_repl(match):
+                      return '((window.__RB_BASE__||"/")+"' + match.group(2)[1:] + '")'
+                  text = re.sub(r'(["\'])(/[^"\']+\.(?:png|jpe?g|webp|avif|svg|gif|ico|mp4|webm|woff2?|ttf|otf|css|js|json|webmanifest))\1', js_repl, text, flags=re.I)
+                  text = re.sub(r'`/(assets/|images/|lovable-uploads/)', r'`${window.__RB_BASE__||"/"}\1', text)
+                  pathlib.Path(rel).write_text(text, encoding="utf-8")
+          pathlib.Path(".nojekyll").touch()
+          total = sum(p.stat().st_size for p in pathlib.Path(".").rglob("*") if p.is_file() and ".git" not in p.parts)
+          print("PODSUMOWANIE strony:", len(raw_routes), "zasoby:", len(downloaded), "bajty:", total)
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short | head -n 200
+          if git diff --cached --quiet; then
+            echo "Brak zmian do zapisania"
+          else
+            git commit -m "Skopiuj aktualna strone rbrothers.pl"
+            git push
+          fi
