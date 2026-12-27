@@ -1,0 +1,18 @@
+name: Rozpakuj nowa strone
+on:
+  push:
+    branches: [wgrywanie]
+permissions:
+  contents: write
+jobs:
+  rozpakuj:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          cat strona.bundle.cz?? > /tmp/strona.bundle
+          echo "b658e22db702583eba36020c6a586fbf80c6d1727138dbd1b2d484c2d79d0061  /tmp/strona.bundle" | sha256sum -c -
+          git fetch /tmp/strona.bundle main:refs/heads/nowa-strona
+          git push origin nowa-strona
